@@ -1,0 +1,165 @@
+(ns cljn-postgres.core
+  (:require [clojure.string :as str])
+  (:include "libpq-fe.h"
+            ;; for OID definitions
+            "catalog/pg_type_d.h"))
+
+(defn open-connection! [{:keys [db-url user password]}]
+  (let [conn (cpp/PQsetdbLogin cpp/nullptr
+                               cpp/nullptr
+                               cpp/nullptr
+                               cpp/nullptr
+                               (str db-url)
+                               (str user)
+                               (str password))]
+    (when (cpp/!= (cpp/PQstatus conn) cpp/CONNECTION_OK)
+      (throw (ex-info (cpp/PQerrorMessage conn) {})))
+    (cpp/box conn)))
+
+(defn close-connection! [conn-box]
+  (cpp/PQfinish (cpp/unbox (:* PGconn) conn-box)))
+
+(defmacro with-connection [[conn-var conn-expr] & exprs]
+  `(let [~conn-var ~conn-expr]
+     (try
+       (do ~@exprs)
+       (finally
+         (close-connection! ~conn-var)))))
+
+(defn- param->oid [param]
+  (cond
+    (boolean? param) cpp/BOOLOID
+    (int? param) cpp/INT8OID
+    (float? param) cpp/FLOAT8OID
+    (string? param) cpp/TEXTOID
+    :else 0))          
+
+(defn- sql-params->exec-params [sql-params]
+  (let [len (count sql-params)
+        params (doto (#cpp (std.vector (:* (:const char))))
+                 (.reserve len))
+        types (doto (#cpp (std.vector Oid))
+                (.reserve len))]
+    (doseq [p sql-params]
+      (.push_back types (param->oid p))
+      (.push_back params (if (nil? p)
+                           cpp/nullptr
+                           (->> (str p) (cpp/cast std.string) (.data)))))
+    [len params types]))
+
+(defn- column->value [col-oid value]
+  (cond
+    (= cpp/BOOLOID col-oid) (= "t" value)
+    (#{cpp/INT2OID cpp/INT4OID cpp/INT8OID} col-oid) (cpp/std.stol value)
+    :else value))
+
+(defn- result->rows [result-box]
+  (let [result (cpp/unbox (:* cpp/PGresult) result-box)
+        read-column (fn [row col]
+                      [(keyword (cpp/PQfname result col))
+                       (if (= (cpp/PQgetisnull result row col) 1)
+                         nil
+                         (column->value
+                          (cpp/PQftype result col)
+                          (cpp/PQgetvalue result row col)))])
+        column-count (cpp/PQnfields result)]
+    (->> (range 0 (cpp/PQntuples result))
+         (mapv (fn [row]
+                 (into {} (->> (range 0 column-count)
+                               (mapv #(read-column row %1)))))))))
+
+(defn- result->update-count [result-box]
+  (let [result (cpp/unbox (:* cpp/PGresult) result-box)
+        [op count] (str/split (str (cpp/PQcmdStatus result)) #" ")]
+    (if (and (not (empty? count))
+             (#{"INSERT" "UPDATE" "DELETE"} op))
+      (cpp/std.stol count)
+      0)))
+
+(defn- result->row-map [result-box]
+  (let [result (cpp/unbox (:* cpp/PGresult) result-box)
+        status (cpp/PQresultStatus result)]
+    (when-not (or (cpp/== status cpp/PGRES_TUPLES_OK)
+                  (cpp/== status cpp/PGRES_COMMAND_OK))
+      (throw (result->ex-info (cpp/box result))))
+    {:rows (result->rows result-box)
+     :update-count (result->update-count result-box)}))
+
+(defn- result->ex-info [result-box]
+  (let [result (cpp/unbox (:* cpp/PGresult) result-box)
+        err-field (fn [f] (cpp/PQresultErrorField result f))]
+    (ex-info (err-field cpp/PG_DIAG_MESSAGE_PRIMARY)
+             {:severity (err-field cpp/PG_DIAG_SEVERITY_NONLOCALIZED)
+              :sqlstate (err-field cpp/PG_DIAG_SQLSTATE)
+              :detail (err-field cpp/PG_DIAG_MESSAGE_DETAIL)})))
+
+(defn execute! [conn-box [sql & sql-params]]
+  (let [conn (cpp/unbox (:* cpp/PGconn) conn-box)
+        [params-len params types] (sql-params->exec-params sql-params)
+        result (cpp/PQexecParams conn
+                                 sql
+                                 params-len
+                                 (->> types
+                                      (cpp/cast (std.vector Oid))
+                                      (.data))
+                                 (->> params
+                                      (cpp/cast (std.vector (:* (:const char))))
+                                      (.data))
+                                 cpp/nullptr
+                                 cpp/nullptr
+                                 0)]
+    (try
+      (result->row-map (cpp/box result))
+      (finally
+        (cpp/PQclear result)))))
+
+(defn query! [conn-box sqls]
+  (-> (execute! conn-box sqls)
+      :rows))
+
+(defn prepare-statement [conn-box sql]
+  (let [conn (cpp/unbox (:* cpp/PGconn) conn-box)
+        result (cpp/PQprepare conn sql sql 0 cpp/nullptr)
+        status (cpp/PQresultStatus result)]
+    (try
+      (when (cpp/!= status cpp/PGRES_COMMAND_OK)
+        (throw (result->ex-info (cpp/box result))))
+      {::conn conn-box
+       ::statement sql}
+      (finally
+        (cpp/PQclear result)))))
+
+(defn execute-prepared! [stmt sql-params]
+  (let [conn (cpp/unbox (:* cpp/PGconn) (::conn stmt))
+        [params-len params _] (sql-params->exec-params sql-params)
+        result (cpp/PQexecPrepared conn
+                                   (::statement stmt)
+                                   params-len
+                                   (->> params
+                                        (cpp/cast (std.vector (:* (:const char))))
+                                        (.data))
+                                   cpp/nullptr
+                                   cpp/nullptr
+                                   0)]
+    (try
+      (result->row-map (cpp/box result))
+      (finally
+        (cpp/PQclear result)))))
+
+(defn close-prepared [stmt]
+  (let [conn (cpp/unbox (:* cpp/PGconn) (::conn stmt))
+        result (cpp/PQclosePrepared conn (::statement stmt))
+        status (cpp/PQresultStatus result)]
+    (try
+      (when (cpp/!= status cpp/PGRES_COMMAND_OK)
+        (throw (result->ex-info (cpp/box result))))
+      (finally
+        (cpp/PQclear result)))))
+
+(defmacro with-prepared [stmt-bindings & exprs]
+  `(let ~stmt-bindings
+     (try
+       (do ~@exprs)
+       (finally
+         (doseq [s# ~(mapv first (partition 2 stmt-bindings))]
+           (close-prepared s#))))))
