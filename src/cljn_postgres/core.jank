@@ -76,6 +76,14 @@
       (cpp/std.stol count)
       0)))
 
+(defn- result->ex-info [result-box]
+  (let [result (cpp/unbox (:* cpp/PGresult) result-box)
+        err-field (fn [f] (cpp/PQresultErrorField result f))]
+    (ex-info (err-field cpp/PG_DIAG_MESSAGE_PRIMARY)
+             {:severity (err-field cpp/PG_DIAG_SEVERITY_NONLOCALIZED)
+              :sqlstate (err-field cpp/PG_DIAG_SQLSTATE)
+              :detail (err-field cpp/PG_DIAG_MESSAGE_DETAIL)})))
+
 (defn- result->row-map [result-box]
   (let [result (cpp/unbox (:* cpp/PGresult) result-box)
         status (cpp/PQresultStatus result)]
@@ -84,14 +92,6 @@
       (throw (result->ex-info (cpp/box result))))
     {:rows (result->rows result-box)
      :update-count (result->update-count result-box)}))
-
-(defn- result->ex-info [result-box]
-  (let [result (cpp/unbox (:* cpp/PGresult) result-box)
-        err-field (fn [f] (cpp/PQresultErrorField result f))]
-    (ex-info (err-field cpp/PG_DIAG_MESSAGE_PRIMARY)
-             {:severity (err-field cpp/PG_DIAG_SEVERITY_NONLOCALIZED)
-              :sqlstate (err-field cpp/PG_DIAG_SQLSTATE)
-              :detail (err-field cpp/PG_DIAG_MESSAGE_DETAIL)})))
 
 (defn execute! [conn-box [sql & sql-params]]
   (let [conn (cpp/unbox (:* cpp/PGconn) conn-box)
@@ -156,10 +156,9 @@
       (finally
         (cpp/PQclear result)))))
 
-(defmacro with-prepared [stmt-bindings & exprs]
-  `(let ~stmt-bindings
+(defmacro with-prepared [[stmt-var stmt-expr] & exprs]
+  `(let [~stmt-var ~stmt-expr]
      (try
        (do ~@exprs)
        (finally
-         (doseq [s# ~(mapv first (partition 2 stmt-bindings))]
-           (close-prepared s#))))))
+         (close-prepared ~stmt-var)))))

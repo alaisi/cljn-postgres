@@ -11,10 +11,10 @@
 (deftest prepared-statements
   (testing "statements returning rows"
     (pg/with-connection [conn (pg/open-connection! {})]
-      (pg/with-prepared [stmt1 (pg/prepare-statement conn "SELECT $1::text a")
-                         stmt2 (pg/prepare-statement conn "SELECT $1::int b")]
-        (is (= (pg/execute-prepared! stmt1 ["xyz"])
-               {:rows [{:a "xyz"}] :update-count 0}))
-        (is (= (pg/execute-prepared! stmt2 [123])
-               {:rows [{:b 123}] :update-count 0}))))))
+      (pg/with-prepared [stmt1 (pg/prepare-statement conn "SELECT $1::text a")]
+        (pg/with-prepared [stmt2 (pg/prepare-statement conn "SELECT $1::int b")]
+          (is (= (pg/execute-prepared! stmt1 ["xyz"])
+                 {:rows [{:a "xyz"}] :update-count 0}))
+          (is (= (pg/execute-prepared! stmt2 [123])
+                 {:rows [{:b 123}] :update-count 0})))))))
 
