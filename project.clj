@@ -1,4 +1,4 @@
-(defproject alaisi/cljn-postgres "0.1-SNAPSHOT"
+(defproject com.github.alaisi/cljn-postgres "0.1-SNAPSHOT"
   :license {:name "Apache License, Version 2.0"
             :url "https://www.apache.org/licenses/LICENSE-2.0"}
   :dependencies [[org.jank-lang.commons/libpq-sys "0.1-SNAPSHOT"]]
