@@ -1,6 +1,7 @@
 (ns cljn-postgres.core-test
   (:require [clojure.test :refer [deftest testing is]]
-            [cljn-postgres.core :as pg]))
+            [cljn-postgres.core :as pg]
+            [cljn-postgres.pool :as pg-pool]))
 
 (deftest queries
   (testing "queries returning rows"
@@ -18,3 +19,14 @@
           (is (= (pg/execute-prepared! stmt2 [123])
                  {:rows [{:b 123}] :update-count 0})))))))
 
+(deftest pooling
+  (testing "connection pooling"
+    (let [db (pg-pool/create-pool {})]
+      (try
+        (pg-pool/with-connection
+          db
+          (fn [conn]
+            (is (= (pg/query! conn ["SELECT 1 n"])
+                   [{:n 1}]))))
+        (finally
+          (pg-pool/close-pool! db))))))

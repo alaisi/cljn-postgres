@@ -1,5 +1,6 @@
 .jank-repl-history
 .nrepl-port
 target/
+clj-kondo/.cache/
 pom.xml
 *~

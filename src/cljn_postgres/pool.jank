@@ -1,0 +1,110 @@
+(ns cljn-postgres.pool
+  (:require [cljn-postgres.core :as pg])
+  (:include "mutex"
+            "chrono"))
+
+(defn create-pool [{:keys [max-size acquire-wait-ms] :as cfg}]
+  {:config (select-keys cfg [:db-url :user :password])
+   :max-size (or max-size 5)
+   :acquire-wait-ms (or acquire-wait-ms 5000)
+   :state (atom {:size 0
+                 :connections '()
+                 :mutex (cpp/box (cpp/new std.mutex))
+                 :mutex-cv (cpp/box (cpp/new std.condition_variable))})})
+
+(defn- new-connection! [state config]
+  (let [success (atom false)]
+    (try
+      (let [conn (pg/open-connection! config)]
+        (reset! success true)
+        conn)
+      (finally
+        (when-not @success
+          (let [{:keys [mutex mutex-cv]} @state
+                mutex (cpp/* (cpp/unbox (:* cpp/std.mutex) mutex))
+                mutex-cv (cpp/* (cpp/unbox (:* cpp/std.condition_variable) mutex-cv))
+                lock (#cpp (std.unique_lock std.mutex) mutex)]
+            (swap! state #(update %1 :size dec))
+            (.unlock lock)
+            (.notify_one mutex-cv)))))))
+
+(defn- timer-millis []
+  (-> (cpp/std.chrono.steady_clock.now)
+      (.time_since_epoch)
+      (cpp// (cpp/std.chrono.milliseconds 1))))
+
+(defn- acquire-wait [lock mutex-cv wait-max-ms]
+  (let [lock (cpp/* (cpp/unbox (:* (std.unique_lock std.mutex)) lock))
+        mutex-cv (cpp/* (cpp/unbox (:* cpp/std.condition_variable) mutex-cv))]
+    (let [wait-ms (- wait-max-ms (timer-millis))
+          timeout? (or (neg? wait-ms)
+                       (cpp/==
+                        (.wait_for mutex-cv lock (cpp/std.chrono.milliseconds wait-ms))
+                        cpp/std.cv_status.timeout))]
+      (when timeout?
+        (throw (ex-info "Timed out waiting for an available connection"
+                        {:error :timeout}))))))
+
+(defn- try-acquire [state max-size]
+  (let [{:keys [connections size] :as snapshot} @state
+        [acquired & free-conns] connections]
+    (if acquired
+      (do
+        (reset! state (assoc snapshot :connections free-conns))
+        acquired)
+      (if (< size max-size)
+        (do 
+          (reset! state (update snapshot :size inc))
+          :open-new)
+        :wait))))
+
+(defn acquire-connection [pool]
+  (let [{:keys [state max-size acquire-wait-ms config]} pool
+        {:keys [mutex mutex-cv]} @state
+        mutex (cpp/* (cpp/unbox (:* cpp/std.mutex) mutex))
+        lock (#cpp (std.unique_lock std.mutex) mutex)]
+    (loop [try-result (try-acquire state max-size)
+           wait-max-ms (+ (timer-millis) acquire-wait-ms)]
+      (if-not (keyword? try-result)
+        try-result
+        (if (= :open-new try-result)
+          (do
+            (.unlock lock)
+            (new-connection! state config))
+          (do
+            (acquire-wait (cpp/box (cpp/& lock)) mutex-cv wait-max-ms)
+            (recur (try-acquire state max-size) wait-max-ms)))))))
+
+(defn release-connection [pool conn]
+  (let [healthy? (pg/connection-healthy? conn)
+        _ (when-not healthy? (pg/close-connection! conn))
+        {:keys [state]} pool
+        {:keys [mutex mutex-cv]} @state
+        mutex (cpp/* (cpp/unbox (:* cpp/std.mutex) mutex))
+        mutex-cv (cpp/* (cpp/unbox (:* cpp/std.condition_variable) mutex-cv))
+        lock (#cpp (std.unique_lock std.mutex) mutex)]
+    (swap! state (fn [s]
+                   (if healthy?
+                     (update s :connections #(cons conn %1))
+                     (update s :size dec))))
+    (.unlock lock)
+    (.notify_one mutex-cv)
+    nil))
+
+(defn with-connection [pool f]
+  (let [conn (acquire-connection pool)]
+    (try
+      (f conn)
+      (finally
+        (release-connection pool conn)))))
+
+(defn close-pool! [{:keys [state]}]
+  (let [{:keys [mutex mutex-cv]} @state
+        mutex (cpp/unbox (:* cpp/std.mutex) mutex)
+        mutex-cv (cpp/unbox (:* cpp/std.condition_variable) mutex-cv)]
+    (let [lock (#cpp (std.unique_lock std.mutex) (cpp/* mutex))]
+      (doseq [conn (:connections @state)]
+        (pg/close-connection! conn)))
+    (cpp/delete mutex)
+    (cpp/delete mutex-cv)
+    (reset! state nil)))
