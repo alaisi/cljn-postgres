@@ -1,10 +1,11 @@
-(ns cljn-postgres.pool
-  (:require [cljn-postgres.core :as pg])
+(ns cljn-postgres.impl.pool
+  (:require [cljn-postgres.impl.pq :as pq])
   (:include "mutex"
             "chrono"))
 
 (defn create-pool [{:keys [max-size acquire-wait-ms] :as cfg}]
-  {:config (select-keys cfg [:db-url :user :password])
+  {:connection-pool true
+   :config (select-keys cfg [:db-url :user :password])
    :max-size (or max-size 5)
    :acquire-wait-ms (or acquire-wait-ms 5000)
    :state (atom {:size 0
@@ -15,7 +16,7 @@
 (defn- new-connection! [state config]
   (let [success (atom false)]
     (try
-      (let [conn (pg/open-connection! config)]
+      (let [conn (pq/open-connection! config)]
         (reset! success true)
         conn)
       (finally
@@ -43,7 +44,7 @@
                         cpp/std.cv_status.timeout))]
       (when timeout?
         (throw (ex-info "Timed out waiting for an available connection"
-                        {:error :timeout}))))))
+                        {:pool-error :timeout}))))))
 
 (defn- try-acquire [state max-size]
   (let [{:keys [connections size] :as snapshot} @state
@@ -58,6 +59,10 @@
           :open-new)
         :wait))))
 
+(defn- wrap-connection [conn pool]
+  {:conn conn
+   :pool pool})
+
 (defn acquire-connection [pool]
   (let [{:keys [state max-size acquire-wait-ms config]} pool
         {:keys [mutex mutex-cv]} @state
@@ -70,14 +75,15 @@
         (if (= :open-new try-result)
           (do
             (.unlock lock)
-            (new-connection! state config))
+            (-> (new-connection! state config) (wrap-connection pool)))
           (do
             (acquire-wait (cpp/box (cpp/& lock)) mutex-cv wait-max-ms)
             (recur (try-acquire state max-size) wait-max-ms)))))))
 
-(defn release-connection [pool conn]
-  (let [healthy? (pg/connection-healthy? conn)
-        _ (when-not healthy? (pg/close-connection! conn))
+(defn release-connection [pooled-conn]
+  (let [{:keys [pool conn]} pooled-conn
+        healthy? (pq/connection-healthy? conn)
+        _ (when-not healthy? (pq/close-connection! conn))
         {:keys [state]} pool
         {:keys [mutex mutex-cv]} @state
         mutex (cpp/* (cpp/unbox (:* cpp/std.mutex) mutex))
@@ -85,18 +91,11 @@
         lock (#cpp (std.unique_lock std.mutex) mutex)]
     (swap! state (fn [s]
                    (if healthy?
-                     (update s :connections #(cons conn %1))
+                     (update s :connections #(cons pooled-conn %1))
                      (update s :size dec))))
     (.unlock lock)
     (.notify_one mutex-cv)
     nil))
-
-(defn with-connection [pool f]
-  (let [conn (acquire-connection pool)]
-    (try
-      (f conn)
-      (finally
-        (release-connection pool conn)))))
 
 (defn close-pool! [{:keys [state]}]
   (let [{:keys [mutex mutex-cv]} @state
@@ -104,7 +103,20 @@
         mutex-cv (cpp/unbox (:* cpp/std.condition_variable) mutex-cv)]
     (let [lock (#cpp (std.unique_lock std.mutex) (cpp/* mutex))]
       (doseq [conn (:connections @state)]
-        (pg/close-connection! conn)))
+        (pq/close-connection! (:conn conn))))
     (cpp/delete mutex)
     (cpp/delete mutex-cv)
     (reset! state nil)))
+
+(defn connection-pool? [conn-or-pool]
+  (and (map? conn-or-pool)
+       (:connection-pool conn-or-pool)))
+
+(defn pooled-connection? [conn]
+  (and (map? conn)
+       (:conn conn)))
+
+(defn unwrap-connection [conn]
+  (if (pooled-connection? conn)
+    (:conn conn)
+    conn))

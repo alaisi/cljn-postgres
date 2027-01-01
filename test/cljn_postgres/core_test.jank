@@ -1,17 +1,16 @@
 (ns cljn-postgres.core-test
   (:require [clojure.test :refer [deftest testing is]]
-            [cljn-postgres.core :as pg]
-            [cljn-postgres.pool :as pg-pool]))
+            [cljn-postgres.core :as pg]))
 
 (deftest queries
   (testing "queries returning rows"
-    (pg/with-connection [conn (pg/open-connection! {})]
+    (pg/with-connection [conn (pg/connect! {})]
       (is (= (pg/execute! conn ["SELECT 1 x"])
              {:rows [{:x 1}] :update-count 0})))))
 
 (deftest prepared-statements
   (testing "statements returning rows"
-    (pg/with-connection [conn (pg/open-connection! {})]
+    (pg/with-connection [conn (pg/connect! {})]
       (pg/with-prepared [stmt1 (pg/prepare-statement conn "SELECT $1::text a")]
         (pg/with-prepared [stmt2 (pg/prepare-statement conn "SELECT $1::int b")]
           (is (= (pg/execute-prepared! stmt1 ["xyz"])
@@ -21,12 +20,15 @@
 
 (deftest pooling
   (testing "connection pooling"
-    (let [db (pg-pool/create-pool {})]
+    (let [pool (pg/connection-pool {})]
       (try
-        (pg-pool/with-connection
-          db
-          (fn [conn]
-            (is (= (pg/query! conn ["SELECT 1 n"])
-                   [{:n 1}]))))
+        (is (= (pg/execute! pool ["SELECT 1 x"])
+               {:rows [{:x 1}] :update-count 0}))
+        (pg/with-connection [conn (pg/acquire pool)]
+          (is (= (pg/execute! conn ["SELECT 1 x"])
+                 {:rows [{:x 1}] :update-count 0}))
+          (pg/with-prepared [stmt (pg/prepare-statement conn "SELECT $1::text a")]
+            (is (= (pg/execute-prepared! stmt ["xyz"])
+                   {:rows [{:a "xyz"}] :update-count 0}))))
         (finally
-          (pg-pool/close-pool! db))))))
+          (pg/close-pool! pool))))))
