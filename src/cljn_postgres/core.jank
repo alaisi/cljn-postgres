@@ -12,15 +12,12 @@
 (defn acquire [pool]
   (pool/acquire-connection pool))
 
-(defn release [pooled-conn]
-  (pool/release-connection pooled-conn))
-
 (defn close-pool! [pool]
   (pool/close-pool! pool))
 
 (defn close! [conn]
   (if (pool/pooled-connection? conn)
-    (release conn)
+    (pool/release-connection conn)
     (pq/close-connection! conn)))
 
 (defmacro with-connection [[conn-var conn-expr] & exprs]
